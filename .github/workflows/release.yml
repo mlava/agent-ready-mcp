@@ -72,6 +72,16 @@ jobs:
           head -1 README.md | grep -qx '# agent-ready-mcp'
           head -1 LICENSE | grep -qx 'MIT License'
 
+      - name: Resolve release version
+        # Every publish step below checks whether its target already holds this
+        # version, so a failed run can be re-run without tripping over the
+        # steps that succeeded (npm versions are immutable: a second
+        # `npm publish` of the same version is a hard 403).
+        run: |
+          echo "PKG_NAME=$(node -p 'require("./package.json").name')" >> "$GITHUB_ENV"
+          echo "PKG_VERSION=$(node -p 'require("./package.json").version')" >> "$GITHUB_ENV"
+          echo "SERVER_NAME=$(node -p 'require("./server.json").name')" >> "$GITHUB_ENV"
+
       - name: Publish to npm
         # Authenticates via npm Trusted Publishing: the package on npmjs.com
         # trusts this repo + this workflow file through GitHub OIDC
@@ -80,7 +90,31 @@ jobs:
         # a bad token with 404 on the PUT, not 401). --provenance attaches a
         # Sigstore attestation tying the tarball to this workflow run, this
         # commit, and this tag. Surfaces as the green "Provenance" badge.
-        run: npm publish --access public --provenance
+        # Skipped when the version is already on npm (a re-run after a later
+        # step failed). Use the https:// URL: the bare host answers 301.
+        run: |
+          if curl -sf -o /dev/null "https://registry.npmjs.org/${PKG_NAME}/${PKG_VERSION}"; then
+            echo "${PKG_NAME}@${PKG_VERSION} is already on npm; skipping publish."
+          else
+            npm publish --access public --provenance
+          fi
+
+      - name: Wait for npm to serve the new version
+        # npm now "processes" a new version before serving it: v0.7.8 returned
+        # 404 for ~130s after a successful publish. The MCP registry checks npm
+        # for the version and rejects the publish (400, "version not found") if
+        # it runs inside that window, which is what failed the v0.7.8 release.
+        # Polls for up to 10 minutes.
+        run: |
+          for i in $(seq 1 40); do
+            if curl -sf -o /dev/null "https://registry.npmjs.org/${PKG_NAME}/${PKG_VERSION}"; then
+              echo "npm serves ${PKG_NAME}@${PKG_VERSION} (after ~$(( (i - 1) * 15 ))s)."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::npm still does not serve ${PKG_NAME}@${PKG_VERSION} after 10 minutes."
+          exit 1
 
       - name: Authenticate to MCP registry via GitHub OIDC
         # No secret needed — the github-oidc method exchanges the workflow's
@@ -89,8 +123,23 @@ jobs:
           "$RUNNER_TEMP/mcp-publisher" login github-oidc
 
       - name: Publish to MCP registry
+        # Skipped when the registry already lists this version. Retries a few
+        # times in case the registry's own npm lookup lags the public registry.
         run: |
-          "$RUNNER_TEMP/mcp-publisher" publish
+          ENCODED_NAME="${SERVER_NAME//\//%2F}"
+          if curl -sf -o /dev/null "https://registry.modelcontextprotocol.io/v0/servers/${ENCODED_NAME}/versions/${PKG_VERSION}"; then
+            echo "${SERVER_NAME}@${PKG_VERSION} is already on the MCP registry; skipping publish."
+            exit 0
+          fi
+          for i in 1 2 3 4; do
+            if "$RUNNER_TEMP/mcp-publisher" publish; then
+              exit 0
+            fi
+            echo "MCP registry publish attempt $i failed; retrying in 30s."
+            sleep 30
+          done
+          echo "::error::MCP registry publish failed after 4 attempts."
+          exit 1
 
       - name: Attach the .mcpb bundle to the GitHub Release
         # Last, deliberately: a GitHub Release is the public announcement, so it
