@@ -21,9 +21,9 @@ commit. `test/version-sync.test.ts` guards this.
 
 ## CI
 
-`.github/workflows/ci.yml` runs on pull requests and pushes to `main`. It uses
-Node 20, installs with `npm ci`, then runs `npm run typecheck`, `npm test`, and
-`npm run build`.
+`.github/workflows/ci.yml` runs on pull requests and pushes to `main`. It tests
+on Node 22 and 24, installs with `npm ci`, then runs `npm run typecheck`,
+`npm test`, and `npm run build`.
 
 ## Release Run
 
@@ -105,10 +105,13 @@ Pushing a `v*` tag triggers `.github/workflows/release.yml`. The workflow:
 7. Runs `npm run pack` to build `agent-ready-mcp.mcpb`.
 8. Downloads the latest `mcp-publisher` from `modelcontextprotocol/registry`.
 9. Validates `server.json` with `mcp-publisher validate server.json`.
-10. Publishes to npm with Sigstore provenance.
-11. Authenticates to the official MCP registry with GitHub OIDC.
-12. Publishes `server.json` to the official MCP registry.
-13. Creates the GitHub Release for the tag and attaches `agent-ready-mcp.mcpb`.
+10. Publishes to npm with Sigstore provenance, unless npm already has the version.
+11. Waits (up to 10 minutes) until npm serves the new version.
+12. Authenticates to the official MCP registry with GitHub OIDC.
+13. Publishes `server.json` to the official MCP registry, unless the registry
+    already lists the version, retrying up to 4 times.
+14. Creates the GitHub Release for the tag and attaches `agent-ready-mcp.mcpb`,
+    replacing the asset if the release already exists.
 
 The two orderings above are deliberate. Validation runs *before* npm publish
 because npm versions are immutable — metadata the registry would reject has to
@@ -119,6 +122,19 @@ the registry have both accepted the version.
 The workflow owns npm publishing, MCP registry publishing, and `.mcpb` bundle
 upload. Never run `npm publish`, `mcp-publisher publish`, or manual bundle upload
 for a release; doing that races the workflow.
+
+### Re-running a failed release
+
+Every publish step checks its target first, so if a run fails partway, use
+**Re-run all jobs** on the failed run. Steps whose target already holds the
+version are skipped. The wait step exists because npm now processes a new
+version before serving it: v0.7.8 returned 404 for about 130 seconds after a
+successful publish, the registry publish ran inside that window and was rejected
+("version not found"), and the release had to be finished by hand.
+
+One gap remains: a re-run that starts while npm is still processing the version
+sees a 404, attempts `npm publish` again, and gets a 403. Wait until
+`https://registry.npmjs.org/agent-ready-mcp/<version>` returns 200, then re-run.
 
 The release workflow needs no stored secrets. npm publishing uses npm Trusted
 Publishing: the `agent-ready-mcp` package on npmjs.com trusts

@@ -11,12 +11,19 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Node 20 reached end of life in April 2026. The published bundle still
+        # targets node20 and package.json `engines` still says >=20; dropping
+        # that for users is a separate, user-facing decision.
+        node-version: ["22", "24"]
     steps:
       - uses: actions/checkout@v5
 
       - uses: actions/setup-node@v5
         with:
-          node-version: "20"
+          node-version: ${{ matrix.node-version }}
           cache: "npm"
 
       - run: npm ci
